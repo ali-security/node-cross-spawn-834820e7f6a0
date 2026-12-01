@@ -7,6 +7,7 @@ const mkdirp = require('mkdirp');
 const childProcess = require('child_process');
 const pathKey = require('path-key')();
 const run = require('./util/run');
+const spawn = require('../index');
 
 const isWin = process.platform === 'win32';
 
@@ -174,6 +175,65 @@ run.methods.forEach((method) => {
 
                 expect(stdout).toBe(arg);
             });
+
+            it('should treat commands that aren\'t written as a plain name or path as a single name in cmd.exe', async () => {
+                // cmd.exe ignores quotes in command names, ends them at the first space, tab, `,`, `;` or `=`,
+                // and finds them with the child's PATHEXT, so it may run a batch file that isn't obvious from the command
+                // The command must be resolved to the same file cmd.exe runs, and must never run another program
+                const fixtures = `${__dirname}/fixtures`;
+                const pathExtWithBatch = { ...process.env, PATHEXT: '.COM;.EXE;.BAT;.CMD' };
+                const cases = [
+                    // [command, options, file that must be resolved and run (or null if nothing may run), its output]
+                    ['"say-foo.bat"', {}, 'say-foo.bat', 'foo'],
+                    ['"say-foo"', {}, 'say-foo.bat', 'foo'],
+                    ['"say-foo.bat', {}, 'say-foo.bat', 'foo'],
+                    ['say-foo.bat"', {}, 'say-foo.bat', 'foo'],
+                    ['say-fo"o.bat', {}, 'say-foo.bat', 'foo'],
+                    ['say-foo foo', {}, null],
+                    ['say-foo\tfoo', {}, null],
+                    ['say-foo,foo', {}, null],
+                    ['say-foo;foo', {}, null],
+                    ['say-foo=foo', {}, null],
+                    ['whoami', { env: pathExtWithBatch }, 'whoami.cmd', 'you sure are someone'],
+                ];
+                const payloads = ['"&echo injected', '" & echo injected & "'];
+                const originalPathExt = process.env.PATHEXT;
+
+                for (const [command, options, file, output] of cases) {
+                    // The PATHEXT case checks that the child's PATHEXT is used, not the parent's
+                    if (options.env) {
+                        process.env.PATHEXT = '.COM;.EXE';
+                    }
+
+                    let parsed;
+                    let stdout;
+                    let error;
+
+                    try {
+                        parsed = spawn._parse(command, payloads, { cwd: fixtures, ...options });
+                        ({ stdout } = await run(method, command, payloads, { cwd: fixtures, ...options })); // eslint-disable-line no-await-in-loop
+                    } catch (err) {
+                        error = err;
+                        stdout = err.stdout;
+                    } finally {
+                        process.env.PATHEXT = originalPathExt;
+                    }
+
+                    stdout = stdout || '';
+
+                    expect(stdout).not.toMatch(/^injected/m);
+
+                    if (file) {
+                        expect(error ? `${JSON.stringify(command)} failed: ${error.message}` : '').toBe('');
+                        expect(parsed.file && path.basename(parsed.file).toLowerCase()).toBe(file);
+                        expect(stdout.trim()).toBe(output);
+                    } else {
+                        // Nothing may run, as there's no program with that name
+                        expect(stdout.trim()).toBe('');
+                        expect(error && error.code).toBe('ENOENT');
+                    }
+                }
+            }, 30000);
         }
 
         it('should handle commands with names of environment variables', async () => {
